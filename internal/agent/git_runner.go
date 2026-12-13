@@ -224,19 +224,40 @@ func (g *GitRunner) Sync(ctx context.Context, cfg RepoConfig, repoKey string) Sy
 	}
 
 	// 2) Attempt non-interactive 3-way merge.
-	if _, err := g.runGit(runCtx, cfg.Path, "merge", "--no-edit", remoteRef); err != nil {
-		// 3) Conflict or merge failure -> immediately abort to keep repo clean.
-		abortCtx, abortCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		_, abortErr := g.runGit(abortCtx, cfg.Path, "merge", "--abort")
-		abortCancel()
+	// On headless servers without global git identity, provide a fallback committer only when unset.
+	mergeArgs := []string{}
+	if v, err := g.runGit(runCtx, cfg.Path, "config", "--get", "user.name"); err != nil || strings.TrimSpace(v) == "" {
+		mergeArgs = append(mergeArgs, "-c", "user.name=git-sync-agent")
+	}
+	if v, err := g.runGit(runCtx, cfg.Path, "config", "--get", "user.email"); err != nil || strings.TrimSpace(v) == "" {
+		mergeArgs = append(mergeArgs, "-c", "user.email=git-sync-agent@localhost")
+	}
+	mergeArgs = append(mergeArgs, "merge", "--no-edit", remoteRef)
+
+	if _, err := g.runGit(runCtx, cfg.Path, mergeArgs...); err != nil {
+		// 3) Check whether a merge is actually in progress (conflict) before aborting.
+		checkCtx, checkCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, mergeInProgress := g.runGit(checkCtx, cfg.Path, "rev-parse", "-q", "--verify", "MERGE_HEAD")
+		checkCancel()
+
+		if mergeInProgress == nil {
+			abortCtx, abortCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			_, abortErr := g.runGit(abortCtx, cfg.Path, "merge", "--abort")
+			abortCancel()
+
+			fillHead()
+			res.Status = protocol.StatusConflictAborted
+			if abortErr != nil {
+				res.Message = fmt.Sprintf("自动合并冲突且 abort 失败: merge=%v; abort=%v", err, abortErr)
+			} else {
+				res.Message = fmt.Sprintf("自动合并存在冲突，已安全回滚 (--abort): %v", err)
+			}
+			return res
+		}
 
 		fillHead()
-		res.Status = protocol.StatusConflictAborted
-		if abortErr != nil {
-			res.Message = fmt.Sprintf("自动合并冲突且 abort 失败: merge=%v; abort=%v", err, abortErr)
-		} else {
-			res.Message = fmt.Sprintf("自动合并存在冲突，已安全回滚 (--abort): %v", err)
-		}
+		res.Status = protocol.StatusError
+		res.Message = fmt.Sprintf("自动合并失败: %v", err)
 		return res
 	}
 

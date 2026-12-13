@@ -57,6 +57,10 @@ func setupGitTestEnv(t *testing.T) gitTestEnv {
 	runGitCmd(t, pusher, "push", "-u", "origin", "main")
 
 	runGitCmd(t, root, "clone", "-b", "main", bare, local)
+	runGitCmd(t, pusher, "config", "user.name", "Tester")
+	runGitCmd(t, pusher, "config", "user.email", "tester@example.com")
+	runGitCmd(t, local, "config", "user.name", "Tester")
+	runGitCmd(t, local, "config", "user.email", "tester@example.com")
 	return gitTestEnv{bareDir: bare, pusherDir: pusher, agentDir: local}
 }
 
