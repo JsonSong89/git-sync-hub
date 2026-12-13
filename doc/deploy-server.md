@@ -150,6 +150,19 @@ curl -s http://127.0.0.1:8080/healthz
 # 预期返回类似: {"cached":0,"clients":0,"rooms":0,"status":"ok"}
 ```
 
+### 3.5 监控已连接 Agent（`/status`）
+
+`/status` 返回每个已连接 agent 的仓库与最近一次同步状态（需与 `/ws` 相同的 `Authorization: Bearer <ws_token>`）：
+
+```bash
+curl -s -H "Authorization: Bearer <ws_token>" http://127.0.0.1:8080/status
+# {"status":"ok","now":"...","clients":9,"repos":1,"detail":{"clients":[{"client_id":"hmu",
+#  "repo_key":"...","hash":"...","status":"up_to_date","message":"已是最新提交","updated_at":"..."}],"cache":[...]}}
+```
+
+`status` 取值同 `status_report`（`synced` / `up_to_date` / `skipped` / `conflict_aborted` / `error`）；
+agent 在**连接时**、收到通知时、以及每次兜底轮询时各上报一次，所以 `updated_at` 一直在推进说明链路活着。
+
 查看实时日志：
 
 ```bash

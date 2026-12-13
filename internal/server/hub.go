@@ -2,7 +2,9 @@ package server
 
 import (
 	"log/slog"
+	"sort"
 	"sync"
+	"time"
 
 	"git-sync-hub/pkg/protocol"
 )
@@ -24,6 +26,31 @@ type RepoState struct {
 	Source     StateSource
 }
 
+// ClientRepoState is one connected client's latest reported view of one repository.
+type ClientRepoState struct {
+	ClientID   string    `json:"client_id"`
+	RepoKey    string    `json:"repo_key"`
+	Hash       string    `json:"hash"`
+	CommitTime int64     `json:"commit_time"`
+	Status     string    `json:"status"`
+	Message    string    `json:"message"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+// RepoCacheState is the server-side authoritative/heuristic state for one repo_key.
+type RepoCacheState struct {
+	RepoKey    string `json:"repo_key"`
+	Hash       string `json:"hash"`
+	CommitTime int64  `json:"commit_time"`
+	Source     string `json:"source"`
+}
+
+// Snapshot is a read-only monitoring view of the hub's in-memory state.
+type Snapshot struct {
+	Clients []ClientRepoState `json:"clients"`
+	Cache   []RepoCacheState  `json:"cache"`
+}
+
 // Sender is the minimal interface Hub needs to deliver a message to a connected client.
 type Sender interface {
 	ClientID() string
@@ -38,6 +65,7 @@ type Hub struct {
 	cache   map[string]RepoState
 	rooms   map[string]map[Sender]string // repo_key -> client -> client's last known hash
 	clients map[Sender]map[string]struct{}
+	reports map[Sender]map[string]ClientRepoState // last status_report per client per repo
 }
 
 // NewHub constructs an empty in-memory Hub.
@@ -50,6 +78,7 @@ func NewHub(logger *slog.Logger) *Hub {
 		cache:   make(map[string]RepoState),
 		rooms:   make(map[string]map[Sender]string),
 		clients: make(map[Sender]map[string]struct{}),
+		reports: make(map[Sender]map[string]ClientRepoState),
 	}
 }
 
@@ -227,6 +256,17 @@ func (h *Hub) HandleStatusReport(c Sender, report protocol.StatusReportPayload) 
 			}
 		}
 	}
+	if _, ok := h.reports[c]; !ok {
+		h.reports[c] = make(map[string]ClientRepoState)
+	}
+	h.reports[c][report.RepoKey] = ClientRepoState{
+		RepoKey:    report.RepoKey,
+		Hash:       report.Hash,
+		CommitTime: report.CommitTime,
+		Status:     report.Status,
+		Message:    report.Message,
+		UpdatedAt:  time.Now(),
+	}
 	h.mu.Unlock()
 
 	h.logger.Info("status report received",
@@ -262,6 +302,7 @@ func (h *Hub) detachClientLocked(c Sender) {
 		}
 	}
 	delete(h.clients, c)
+	delete(h.reports, c)
 }
 
 // RepoState returns the cached state for repoKey, if present.
@@ -277,6 +318,48 @@ func (h *Hub) Stats() (clients, rooms, cached int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return len(h.clients), len(h.rooms), len(h.cache)
+}
+
+// Snapshot returns a read-only view of every connected client's subscribed
+// repositories together with their latest reported sync status, plus the
+// server-side cached repo states. Used by the /status monitoring endpoint.
+func (h *Hub) Snapshot() Snapshot {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	snap := Snapshot{
+		Clients: make([]ClientRepoState, 0, len(h.clients)),
+		Cache:   make([]RepoCacheState, 0, len(h.cache)),
+	}
+	for c, subSet := range h.clients {
+		for key := range subSet {
+			item := ClientRepoState{ClientID: c.ClientID(), RepoKey: key, Status: "unknown", Message: "尚未上报"}
+			if room, ok := h.rooms[key]; ok {
+				item.Hash = room[c]
+			}
+			if rep, ok := h.reports[c][key]; ok {
+				item = rep
+				item.ClientID = c.ClientID()
+			}
+			snap.Clients = append(snap.Clients, item)
+		}
+	}
+	for key, st := range h.cache {
+		snap.Cache = append(snap.Cache, RepoCacheState{
+			RepoKey:    key,
+			Hash:       st.Hash,
+			CommitTime: st.CommitTime,
+			Source:     string(st.Source),
+		})
+	}
+	sort.Slice(snap.Clients, func(i, j int) bool {
+		if snap.Clients[i].ClientID != snap.Clients[j].ClientID {
+			return snap.Clients[i].ClientID < snap.Clients[j].ClientID
+		}
+		return snap.Clients[i].RepoKey < snap.Clients[j].RepoKey
+	})
+	sort.Slice(snap.Cache, func(i, j int) bool { return snap.Cache[i].RepoKey < snap.Cache[j].RepoKey })
+	return snap
 }
 
 // CloseAll disconnects all currently registered clients by invoking closer on each.

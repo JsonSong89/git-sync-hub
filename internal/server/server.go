@@ -45,6 +45,7 @@ func New(cfg Config, logger *slog.Logger) *Server {
 	s.mux.HandleFunc("/webhook/gitlab", s.handleGitLabWebhook)
 	s.mux.HandleFunc("/webhook/gitea", s.handleGiteaWebhook)
 	s.mux.HandleFunc("/webhook/codeup", s.handleCodeupWebhook)
+	s.mux.HandleFunc("/status", s.handleStatus)
 	s.mux.HandleFunc("/healthz", s.handleHealthz)
 	return s
 }
@@ -70,6 +71,33 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		"clients": clients,
 		"rooms":   rooms,
 		"cached":  cached,
+	})
+}
+
+// handleStatus returns a read-only monitoring snapshot of every connected agent
+// and its latest per-repo sync status. Requires the same Bearer token as /ws.
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.authenticateWS(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	snap := s.hub.Snapshot()
+	clients := make(map[string]int, len(snap.Clients))
+	for _, c := range snap.Clients {
+		clients[c.ClientID]++
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "ok",
+		"now":     s.now().Format(time.RFC3339),
+		"clients": len(clients),
+		"repos":   len(snap.Cache),
+		"detail":  snap,
 	})
 }
 

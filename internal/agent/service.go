@@ -132,10 +132,18 @@ func (s *Service) Start() {
 			}
 		},
 		OnConnected: func(isReconnect bool) {
-			if isReconnect && cfg.SyncOnReconnect {
+			if !cfg.SyncOnReconnect {
+				return
+			}
+			if isReconnect {
 				s.logger.Info("triggering sync_on_reconnect check")
 				mgr.TriggerAll(ctx, "reconnect")
+				return
 			}
+			// 首次连接也做一次本地检查：既修正冷启动时的分叉，也让服务端
+			// 立即拿到本轮 status_report（否则 /status 会有一段“尚未上报”）。
+			s.logger.Info("triggering startup sync check")
+			mgr.TriggerAll(ctx, "startup")
 		},
 		OnStateChange: func(snap ConnSnapshot) {
 			s.mu.Lock()
