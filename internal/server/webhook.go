@@ -230,6 +230,92 @@ func (s *Server) handleGiteaWebhook(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleCodeupWebhook implements the Aliyun Codeup (云效代码管理) push hook.
+// Codeup sends the shared secret in the X-Codeup-Token header (plain compare,
+// not HMAC) and puts the repository URLs under "repository" instead of the
+// GitLab-style "project" object, so it cannot share /webhook/gitlab.
+func (s *Server) handleCodeupWebhook(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	expected := s.cfg.Webhooks.CodeupToken
+	if expected == "" {
+		http.Error(w, "codeup webhook not configured", http.StatusForbidden)
+		return
+	}
+
+	if !secureStringEqual(r.Header.Get("X-Codeup-Token"), expected) {
+		http.Error(w, "invalid token", http.StatusUnauthorized)
+		return
+	}
+
+	body, err := readLimitedBody(r)
+	if err != nil {
+		http.Error(w, "failed to read body", http.StatusBadRequest)
+		return
+	}
+
+	var payload struct {
+		ObjectKind string `json:"object_kind"`
+		Ref        string `json:"ref"`
+		After      string `json:"after"`
+		Deleted    bool   `json:"deleted"`
+		Repository struct {
+			GitHTTPURL string `json:"git_http_url"`
+			GitSSHURL  string `json:"git_ssh_url"`
+			URL        string `json:"url"`
+			Homepage   string `json:"homepage"`
+		} `json:"repository"`
+		Project struct {
+			GitHTTPURL string `json:"git_http_url"`
+			HTTPURL    string `json:"http_url"`
+			WebURL     string `json:"web_url"`
+			GitSSHURL  string `json:"git_ssh_url"`
+		} `json:"project"`
+		Commits []struct {
+			ID        string `json:"id"`
+			Timestamp string `json:"timestamp"`
+		} `json:"commits"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		http.Error(w, "invalid json payload", http.StatusBadRequest)
+		return
+	}
+	if payload.ObjectKind != "" && payload.ObjectKind != "push" {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ignored", "reason": "object_kind=" + payload.ObjectKind})
+		return
+	}
+
+	tsStr := ""
+	for i := len(payload.Commits) - 1; i >= 0; i-- {
+		if payload.Commits[i].ID == payload.After && payload.Commits[i].Timestamp != "" {
+			tsStr = payload.Commits[i].Timestamp
+			break
+		}
+	}
+	if tsStr == "" && len(payload.Commits) > 0 {
+		tsStr = payload.Commits[len(payload.Commits)-1].Timestamp
+	}
+
+	s.dispatchPush(w, parsedPush{
+		Ref:     payload.Ref,
+		After:   payload.After,
+		Deleted: payload.Deleted,
+		RepoURL: firstNonEmpty(
+			payload.Repository.GitHTTPURL,
+			payload.Repository.URL,
+			payload.Repository.GitSSHURL,
+			payload.Repository.Homepage,
+			payload.Project.GitHTTPURL,
+			payload.Project.HTTPURL,
+			payload.Project.WebURL,
+			payload.Project.GitSSHURL,
+		),
+		CommitTime: s.parseCommitTime(tsStr),
+	})
+}
+
 func (s *Server) dispatchPush(w http.ResponseWriter, p parsedPush) {
 	if !strings.HasPrefix(p.Ref, "refs/heads/") {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ignored", "reason": "non-branch ref"})

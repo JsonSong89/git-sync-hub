@@ -44,6 +44,7 @@ func New(cfg Config, logger *slog.Logger) *Server {
 	s.mux.HandleFunc("/webhook/github", s.handleGitHubWebhook)
 	s.mux.HandleFunc("/webhook/gitlab", s.handleGitLabWebhook)
 	s.mux.HandleFunc("/webhook/gitea", s.handleGiteaWebhook)
+	s.mux.HandleFunc("/webhook/codeup", s.handleCodeupWebhook)
 	s.mux.HandleFunc("/healthz", s.handleHealthz)
 	return s
 }

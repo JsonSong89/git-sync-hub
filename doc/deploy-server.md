@@ -243,6 +243,10 @@ sudo journalctl -u git-sync-agent -f
 | **GitHub** | `https://sync.yourdomain.com/webhook/github` | `application/json` | `Secret` 填 `github_secret` | Just the `push` event |
 | **GitLab** | `https://sync.yourdomain.com/webhook/gitlab` | `application/json` | `Secret token` 填 `gitlab_token` | `Push events` |
 | **Gitea** | `https://sync.yourdomain.com/webhook/gitea` | `application/json` | `Secret` 填 `gitea_secret` | `Push events` |
+| **阿里云 Codeup** | `https://sync.yourdomain.com/webhook/codeup` | `application/json` | `Secret Token` 填 `codeup_token` | 仅勾「推送事件」 |
+
+> **Codeup 说明**：Codeup（云效代码管理）的推送 payload 是「GitLab 风味」但不兼容 GitLab 入口——密钥走 `X-Codeup-Token` 头（明文比对，非 HMAC），仓库地址在 `repository.git_http_url` 而非 `project.*`，因此单独提供 `/webhook/codeup`。
+> 面板上的「Test Hook」只发 `{"before":...,"after":...}`、不含 `ref`，会被判为 `non-branch ref` 返回 `ignored`，属正常现象，需真实 push 才能验证链路。
 
 > **RepoKey 对齐说明**：客户端与 Webhook 即使一方使用 SSH（`git@github.com:Org/Repo.git`）、另一方使用 HTTPS（`https://github.com/org/repo.git`），两端均会按 SPEC §2 自动归一化为 `github.com/org/repo` 并与目标分支拼装计算相同的 MD5 `repo_key`。
 

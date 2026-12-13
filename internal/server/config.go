@@ -27,6 +27,7 @@ type WebhooksConfig struct {
 	GitHubSecret string `yaml:"github_secret"`
 	GitLabToken  string `yaml:"gitlab_token"`
 	GiteaSecret  string `yaml:"gitea_secret"`
+	CodeupToken  string `yaml:"codeup_token"`
 }
 
 // HeartbeatConfig configures server WebSocket ping/pong timeouts.

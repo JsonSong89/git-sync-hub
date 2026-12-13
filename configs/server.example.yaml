@@ -8,6 +8,8 @@ webhooks:
   github_secret: "your-github-webhook-secret"
   gitlab_token: "your-gitlab-secret-token"
   gitea_secret: "your-gitea-webhook-secret"
+  # 阿里云 Codeup(云效)：Codeup 用 X-Codeup-Token 头 + repository.git_http_url，单独一条路由
+  codeup_token: ""
 
 heartbeat:
   ping_interval_sec: 30
