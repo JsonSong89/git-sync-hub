@@ -1,0 +1,14 @@
+listen_addr: "127.0.0.1:8080"
+log_level: "info"
+
+auth:
+  ws_token: "replace-with-strong-random-token"
+
+webhooks:
+  github_secret: "your-github-webhook-secret"
+  gitlab_token: "your-gitlab-secret-token"
+  gitea_secret: "your-gitea-webhook-secret"
+
+heartbeat:
+  ping_interval_sec: 30
+  pong_timeout_sec: 90

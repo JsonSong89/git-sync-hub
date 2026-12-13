@@ -1,0 +1,22 @@
+# Binaries and build outputs
+bin/
+build/
+dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Local configs and logs
+.log/
+server.yaml
+agent.yaml
+*.local.yaml
+
+# IDE
+.idea/
+.vscode/
+*.swp
+.DS_Store

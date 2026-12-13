@@ -1,0 +1,29 @@
+client_id: "linux-app-node-01"
+server_url: "wss://sync.yourdomain.com/ws"
+ws_token: "replace-with-strong-random-token"
+log_level: "info"
+
+# 可选：兜底低频轮询（0 表示关闭，推荐 300~600s 防止极端情况漏同步）
+fallback_poll_sec: 600
+# 重连成功后是否主动触发一次本地安全检查
+sync_on_reconnect: true
+
+# 桌面端可选偏好（CLI Agent 会忽略）
+auto_connect: true
+minimize_to_tray: true
+
+repos:
+  - name: "project-a"
+    path: "/var/www/project-a"
+    branch: "main"
+    remote: "origin"            # 默认 origin，启动时自动读取其 URL 计算 repo_key
+    merge_mode: "ff-only"       # 可选: "ff-only" (默认最安全) | "auto-merge"
+    git_timeout_sec: 60
+    # 可选：仅在同步成功（HEAD 更新）后在仓库目录下执行的回调命令
+    post_sync_cmd: ""
+
+  - name: "project-b"
+    path: "/opt/services/project-b"
+    branch: "release"
+    merge_mode: "ff-only"
+    git_timeout_sec: 60
