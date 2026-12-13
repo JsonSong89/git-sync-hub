@@ -3,6 +3,8 @@
 本文档介绍如何在公网 Linux 服务器部署无状态中继服务端 `git-relay-server`，以及如何在内网 Linux 服务器部署无头客户端 `git-sync-agent` 并对接 GitHub / GitLab / Gitea Webhook。
 
 > Nginx HTTPS/WSS 反向代理详细配置请参阅 [`doc/nginx-config.md`](nginx-config.md)。
+>
+> **快捷部署**：仓库已在 [`deploy/linux/`](../deploy/linux/) 预置了开箱即用的 Linux 配置文件模板与安装脚本（`server.yaml.example`、`systemd/git-relay-server.service`、`systemd/git-sync-agent.service`、`nginx/git-sync-hub.conf`、`install-server.sh`），可直接上传到 Linux 服务器执行 `sudo bash deploy/linux/install-server.sh <二进制路径>` 完成自动安装与密钥初始化。
 
 ---
 

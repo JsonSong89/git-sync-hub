@@ -1,0 +1,27 @@
+[Unit]
+Description=Git-Sync-Relay Stateless Server
+Documentation=https://github.com/JsonSong89/git-sync-hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gitsync
+Group=gitsync
+ExecStart=/opt/git-sync-hub/bin/git-relay-server -config /etc/git-sync-hub/server.yaml
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+
+# 安全加固（服务端无状态、纯内存运行，不写磁盘）
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+
+[Install]
+WantedBy=multi-user.target

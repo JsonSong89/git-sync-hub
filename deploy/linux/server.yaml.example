@@ -1,0 +1,23 @@
+# Git-Sync-Relay 服务端 Linux 生产配置模板
+# 目标路径: /etc/git-sync-hub/server.yaml (建议权限: chmod 600, 属主 gitsync:gitsync)
+# 密钥生成命令: openssl rand -hex 32
+
+listen_addr: "127.0.0.1:8080"
+log_level: "info"
+
+auth:
+  # 客户端连接 /ws 时携带的 Bearer Token（必填，强随机字符串）
+  ws_token: "CHANGE_ME_WS_TOKEN"
+
+webhooks:
+  # 仅配置需要启用的平台密钥；留空的平台接口会自动拒绝请求 (403)
+  github_secret: "CHANGE_ME_GITHUB_SECRET"
+  gitlab_token: ""
+  gitea_secret: ""
+
+heartbeat:
+  # 服务端定时向客户端发送 WebSocket Ping 的间隔（秒）
+  # Nginx 的 proxy_read_timeout 必须显著大于此值（推荐 300s）
+  ping_interval_sec: 30
+  # 未收到 Pong / 数据帧的读超时时间（秒）
+  pong_timeout_sec: 90

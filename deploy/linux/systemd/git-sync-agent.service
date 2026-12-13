@@ -1,0 +1,18 @@
+[Unit]
+Description=Git-Sync-Relay Client Agent
+Documentation=https://github.com/JsonSong89/git-sync-hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 严禁使用 root：请替换为拥有本地 Git 仓库与 SSH Key 权限的普通业务用户
+User=deploy
+Group=deploy
+Environment="HOME=/home/deploy"
+ExecStart=/usr/local/bin/git-sync-agent -config /home/deploy/.config/git-sync-hub/agent.yaml
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
