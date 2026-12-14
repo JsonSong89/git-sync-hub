@@ -54,6 +54,7 @@ func main() {
 		quitting atomic.Bool
 
 		trayStatusItem  *mygo.MenuItem
+		trayPauseItem   *mygo.MenuItem
 		trayConnectItem *mygo.MenuItem
 	)
 
@@ -71,6 +72,7 @@ func main() {
 		tr := tray
 		s := svc
 		stItem := trayStatusItem
+		pItem := trayPauseItem
 		connItem := trayConnectItem
 		mu.Unlock()
 		if tr == nil || s == nil {
@@ -86,10 +88,20 @@ func main() {
 		case agent.ConnReconnecting:
 			statusLabel = fmt.Sprintf("重连中 (#%d)", snap.Conn.Attempts)
 		}
+		if snap.Paused {
+			statusLabel += " · 已暂停"
+		}
 		tip := fmt.Sprintf("Git-Sync-Hub · %s (%d 个仓库)", statusLabel, len(snap.Repos))
 		tr.SetToolTip(tip)
 		if stItem != nil {
 			stItem.SetLabel(fmt.Sprintf("状态：%s（%d 个仓库）", statusLabel, len(snap.Repos)))
+		}
+		if pItem != nil {
+			if snap.Paused {
+				pItem.SetLabel("恢复全部同步")
+			} else {
+				pItem.SetLabel("暂停全部同步")
+			}
 		}
 		if connItem != nil {
 			if snap.Running {
@@ -188,13 +200,24 @@ func main() {
 			Label:    "状态：未连接",
 			Disabled: true,
 		}
+		pauseItem := &mygo.MenuItem{
+			ID:    "toggle-pause",
+			Label: "暂停全部同步",
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				nextPaused := !service.IsPaused()
+				go func() {
+					service.SetPaused(nextPaused)
+					updateTray()
+				}()
+			},
+		}
 		connItem := &mygo.MenuItem{
 			ID:    "toggle-conn",
 			Label: "连接中继服务端",
 			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
 				if service.Snapshot().Running {
 					go func() {
-						service.Stop()
+						service.StopRelay()
 						updateTray()
 					}()
 				} else if service.Config().ServerURL != "" {
@@ -225,6 +248,7 @@ func main() {
 					service.SyncAll()
 				},
 			},
+			pauseItem,
 			connItem,
 			mygo.Separator(),
 			{
@@ -257,6 +281,7 @@ func main() {
 		svc = service
 		appView = av
 		trayStatusItem = stItem
+		trayPauseItem = pauseItem
 		trayConnectItem = connItem
 		mu.Unlock()
 
@@ -281,6 +306,7 @@ func main() {
 		}
 
 		av.Show(view.PageRepos)
+		service.StartAutoPush()
 		if cfg.AutoConnect && cfg.ServerURL != "" {
 			service.Start()
 		}

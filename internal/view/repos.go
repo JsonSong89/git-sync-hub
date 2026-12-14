@@ -21,20 +21,76 @@ type ReposPage struct {
 	table    ui.ListState
 
 	// Add / Edit modal state
-	editOpen    bool
-	editIndex   int // -1 for new repo
-	formName    string
-	formPath    string
-	formBranch  string
-	formRemote  string
-	formMode    string
-	formTimeout string
-	formPostCmd string
-	inspectMsg  string
+	editOpen        bool
+	editIndex       int // -1 for new repo
+	formName        string
+	formPath        string
+	formBranch      string
+	formRemote      string
+	formMode        string
+	formTimeout     string
+	formPostCmd     string
+	formPaused      bool
+	formAutoPush    bool
+	formDelayPreset string
+	formDelaySec    string
+	formCommitMsg   string
+	inspectMsg      string
 
 	// Delete confirmation
 	confirmDelete bool
 	deleteIndex   int
+}
+
+const delayPresetCustom = "自定义"
+
+var autoPushDelayPresets = []struct {
+	label string
+	sec   int
+}{
+	{"30秒", 30},
+	{"1分钟", 60},
+	{"3分钟", 180},
+	{"5分钟", 300},
+	{"10分钟", 600},
+	{"30分钟", 1800},
+}
+
+var autoPushDelayOptions = []string{"30秒", "1分钟", "3分钟", "5分钟", "10分钟", "30分钟", delayPresetCustom}
+
+func presetToSec(label string) (int, bool) {
+	for _, p := range autoPushDelayPresets {
+		if p.label == label {
+			return p.sec, true
+		}
+	}
+	return 0, false
+}
+
+func secToPreset(secStr string) string {
+	v, err := strconv.Atoi(strings.TrimSpace(secStr))
+	if err != nil {
+		return delayPresetCustom
+	}
+	for _, p := range autoPushDelayPresets {
+		if p.sec == v {
+			return p.label
+		}
+	}
+	return delayPresetCustom
+}
+
+func formatDelaySec(sec int) string {
+	if sec <= 0 {
+		sec = agent.DefaultAutoPushDelaySec
+	}
+	if sec%3600 == 0 {
+		return fmt.Sprintf("%d小时", sec/3600)
+	}
+	if sec%60 == 0 {
+		return fmt.Sprintf("%d分钟", sec/60)
+	}
+	return fmt.Sprintf("%d秒", sec)
 }
 
 func (a *App) initReposPage() {
@@ -61,6 +117,11 @@ func (a *App) openAddRepoModal() {
 	a.Repos.formMode = agent.MergeModeFFOnly
 	a.Repos.formTimeout = "60"
 	a.Repos.formPostCmd = ""
+	a.Repos.formPaused = false
+	a.Repos.formAutoPush = false
+	a.Repos.formDelaySec = strconv.Itoa(agent.DefaultAutoPushDelaySec)
+	a.Repos.formDelayPreset = secToPreset(a.Repos.formDelaySec)
+	a.Repos.formCommitMsg = ""
 	a.Repos.inspectMsg = ""
 	a.Repos.editOpen = true
 	a.refresh()
@@ -86,6 +147,15 @@ func (a *App) openEditRepoModal(idx int) {
 	}
 	a.Repos.formTimeout = strconv.Itoa(timeout)
 	a.Repos.formPostCmd = rc.PostSyncCmd
+	a.Repos.formPaused = rc.Paused
+	a.Repos.formAutoPush = rc.AutoPush
+	delaySec := rc.AutoPushDelaySec
+	if delaySec <= 0 {
+		delaySec = agent.DefaultAutoPushDelaySec
+	}
+	a.Repos.formDelaySec = strconv.Itoa(delaySec)
+	a.Repos.formDelayPreset = secToPreset(a.Repos.formDelaySec)
+	a.Repos.formCommitMsg = rc.CommitMessage
 	a.Repos.inspectMsg = ""
 	a.Repos.editOpen = true
 	a.refresh()
@@ -96,10 +166,12 @@ func (a *App) reposPage(c *ui.Context) {
 	services := c.Services()
 	repos := a.snap.Repos
 
-	var healthyCount, syncingCount, attentionCount int
+	var healthyCount, syncingCount, pausedCount, attentionCount int
 	for _, r := range repos {
 		if r.Syncing {
 			syncingCount++
+		} else if r.Config.Paused {
+			pausedCount++
 		} else if r.Status == protocol.StatusSynced || r.Status == protocol.StatusUpToDate {
 			healthyCount++
 		} else if r.Status == protocol.StatusError || r.Status == protocol.StatusConflictAborted || r.Status == protocol.StatusSkipped {
@@ -108,6 +180,12 @@ func (a *App) reposPage(c *ui.Context) {
 	}
 
 	desc := fmt.Sprintf("共 %d 个仓库 · 正常 %d · 同步中 %d · 需关注 %d", len(repos), healthyCount, syncingCount, attentionCount)
+	if pausedCount > 0 {
+		desc += fmt.Sprintf(" · 已暂停 %d", pausedCount)
+	}
+	if a.snap.Paused {
+		desc += " · 全局同步已暂停"
+	}
 	if a.snap.Conn.LastError != "" && a.snap.Conn.State != agent.ConnConnected {
 		desc += " · 最近连接异常：" + a.snap.Conn.LastError
 	}
@@ -115,6 +193,11 @@ func (a *App) reposPage(c *ui.Context) {
 	page(c, "仓库管理", desc, func() {
 		// Action toolbar
 		hasSel := a.Repos.Selected >= 0 && a.Repos.Selected < len(repos)
+		selPaused := hasSel && repos[a.Repos.Selected].Config.Paused
+		pauseBtnLabel := "暂停所选"
+		if selPaused {
+			pauseBtnLabel = "恢复所选"
+		}
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(t.Space(2)).Children(func() {
 			ui.PrimaryButton(c, "添加仓库").OnClick(func() {
 				a.openAddRepoModal()
@@ -131,6 +214,18 @@ func (a *App) reposPage(c *ui.Context) {
 					a.svc.SyncRepo(a.Repos.Selected)
 					a.toast("已触发单仓同步", repos[a.Repos.Selected].Config.DisplayName(), "")
 					a.refresh()
+				}
+			})
+			ui.Button(c, "立即提交推送").Disabled(!hasSel).OnClick(func() {
+				if a.svc != nil && hasSel {
+					a.svc.PushRepo(a.Repos.Selected)
+					a.toast("已触发提交推送", repos[a.Repos.Selected].Config.DisplayName(), "")
+					a.refresh()
+				}
+			})
+			ui.Button(c, pauseBtnLabel).Disabled(!hasSel).OnClick(func() {
+				if hasSel {
+					a.toggleRepoPaused(a.Repos.Selected, !selPaused)
 				}
 			})
 			ui.Button(c, "编辑").Disabled(!hasSel).OnClick(func() {
@@ -173,17 +268,18 @@ func (a *App) reposPage(c *ui.Context) {
 				}
 
 				cols := []ui.TableColumn{
-					{Title: "仓库", Width: 170, MinWidth: 110},
-					{Title: "目标分支", Width: 110, MinWidth: 80},
-					{Title: "合并策略", Width: 95, MinWidth: 80},
-					{Title: "当前提交", Width: 90, MinWidth: 75},
-					{Title: "状态", Width: 95, MinWidth: 80},
-					{Title: "最近同步", Width: 90, MinWidth: 75},
-					{Title: "说明", MinWidth: 180},
+					{Title: "仓库", Width: 155, MinWidth: 100},
+					{Title: "目标分支", Width: 95, MinWidth: 75},
+					{Title: "自动推送", Width: 110, MinWidth: 85},
+					{Title: "当前提交", Width: 85, MinWidth: 70},
+					{Title: "状态", Width: 90, MinWidth: 75},
+					{Title: "最近同步", Width: 85, MinWidth: 70},
+					{Title: "说明", MinWidth: 170},
 				}
 
 				tbl := ui.Table(c, &a.Repos.table, cols, len(repos), func(row, col int) {
 					r := repos[row]
+					isPaused := r.Config.Paused || a.snap.Paused
 					switch col {
 					case 0:
 						ui.Text(c, r.Config.DisplayName()).SingleLine().Bold()
@@ -194,11 +290,20 @@ func (a *App) reposPage(c *ui.Context) {
 						}
 						ui.Text(c, branchText).SingleLine()
 					case 2:
-						ui.Text(c, r.Config.MergeMode).SingleLine().TextColor(t.TextMuted)
+						switch {
+						case !r.Config.AutoPush:
+							ui.Text(c, "关闭").SingleLine().TextColor(t.TextMuted)
+						case isPaused:
+							ui.Text(c, "已暂停").SingleLine().TextColor(t.TextMuted)
+						case !r.NextPushAt.IsZero():
+							ui.Textf(c, "待推 %s", r.NextPushAt.Format("15:04:05")).SingleLine().TextColor(t.Accent)
+						default:
+							ui.Textf(c, "开启 (%s)", formatDelaySec(r.Config.AutoPushDelaySec)).SingleLine()
+						}
 					case 3:
 						ui.Text(c, shortHash(r.Hash)).SingleLine()
 					case 4:
-						repoStatusBadge(c, r.Syncing, r.Status)
+						repoStatusBadge(c, r.Syncing, isPaused, r.Status)
 					case 5:
 						ts := "-"
 						if !r.LastSyncAt.IsZero() {
@@ -233,8 +338,19 @@ func (a *App) reposPage(c *ui.Context) {
 						if remoteLine == "" {
 							remoteLine = "(未检测到 Remote URL)"
 						}
-						ui.Textf(c, "远端 (%s)：%s  |  RepoKey：%s", sel.Config.Remote, remoteLine, emptyDash(sel.RepoKey)).
+						ui.Textf(c, "远端 (%s)：%s  |  策略：%s  |  RepoKey：%s",
+							sel.Config.Remote, remoteLine, sel.Config.MergeMode, emptyDash(sel.RepoKey)).
 							SingleLine().TextColor(t.TextMuted)
+						if sel.Config.AutoPush {
+							pushLine := fmt.Sprintf("自动提交推送：开启（编辑停止 %s 后自动 commit & push）", formatDelaySec(sel.Config.AutoPushDelaySec))
+							if sel.Config.Paused || a.snap.Paused {
+								pushLine = fmt.Sprintf("自动提交推送：已暂停（设定延迟 %s）", formatDelaySec(sel.Config.AutoPushDelaySec))
+							}
+							if !sel.LastPushAt.IsZero() {
+								pushLine += "  |  最近推送：" + sel.LastPushAt.Format("15:04:05")
+							}
+							ui.Text(c, pushLine).SingleLine().TextColor(t.TextMuted)
+						}
 						if sel.Config.PostSyncCmd != "" {
 							ui.Textf(c, "同步后回调命令：%s", sel.Config.PostSyncCmd).
 								SingleLine().TextColor(t.TextMuted)
@@ -258,50 +374,89 @@ func (a *App) repoEditModal(c *ui.Context) {
 		if a.Repos.editIndex >= 0 {
 			title = "编辑本地仓库"
 		}
-		ui.Column(c).Width(560).Gap(t.Space(3)).Padding(t.Space(5)).Children(func() {
+		ui.Column(c).Width(580).Gap(t.Space(3)).Padding(t.Space(5)).Children(func() {
 			ui.Text(c, title).FontSize(t.FontSize * 1.25).Bold()
 			ui.Text(c, "客户端会自动执行 git remote get-url 计算 RepoKey，无需手动填写 URL 或 MD5。").
 				TextColor(t.TextMuted)
 
-			ui.Field(c, "显示名称（可选，留空自动取目录名）", func() {
-				ui.TextInput(c, &a.Repos.formName).FillWidth().Placeholder("例如：docs-site")
-			})
-
-			a.dirField(c, "本地仓库路径", &a.Repos.formPath, "例如：D:\\workspace\\my-project")
-
-			ui.Row(c).FillWidth().Gap(t.Space(3)).Children(func() {
-				ui.Column(c).Grow(1).Children(func() {
-					ui.Field(c, "目标分支", func() {
-						ui.TextInput(c, &a.Repos.formBranch).FillWidth().Placeholder("main")
+			ui.Scroll(c).MaxHeight(420).FillWidth().Children(func() {
+				ui.Column(c).FillWidth().Gap(t.Space(3)).Children(func() {
+					ui.Field(c, "显示名称（可选，留空自动取目录名）", func() {
+						ui.TextInput(c, &a.Repos.formName).FillWidth().Placeholder("例如：bruno-docs")
 					})
-				})
-				ui.Column(c).Grow(1).Children(func() {
-					ui.Field(c, "远端名称 (Remote)", func() {
-						ui.TextInput(c, &a.Repos.formRemote).FillWidth().Placeholder("origin")
+
+					a.dirField(c, "本地仓库路径", &a.Repos.formPath, "例如：D:\\workspace\\bruno-docs")
+
+					ui.Row(c).FillWidth().Gap(t.Space(3)).Children(func() {
+						ui.Column(c).Grow(1).Children(func() {
+							ui.Field(c, "目标分支", func() {
+								ui.TextInput(c, &a.Repos.formBranch).FillWidth().Placeholder("main")
+							})
+						})
+						ui.Column(c).Grow(1).Children(func() {
+							ui.Field(c, "远端名称 (Remote)", func() {
+								ui.TextInput(c, &a.Repos.formRemote).FillWidth().Placeholder("origin")
+							})
+						})
 					})
+
+					ui.Row(c).FillWidth().Gap(t.Space(3)).Children(func() {
+						ui.Column(c).Grow(1).Children(func() {
+							ui.Field(c, "拉取合并策略", func() {
+								ui.Select(c, &a.Repos.formMode, []string{agent.MergeModeFFOnly, agent.MergeModeAutoMerge}).FillWidth()
+							})
+						})
+						ui.Column(c).Grow(1).Children(func() {
+							ui.Field(c, "Git 超时 (秒)", func() {
+								ui.TextInput(c, &a.Repos.formTimeout).FillWidth().Placeholder("60")
+							})
+						})
+					})
+
+					ui.Field(c, "同步后回调命令 post_sync_cmd（可选）", func() {
+						ui.TextInput(c, &a.Repos.formPostCmd).FillWidth().Placeholder("仅在拉取同步成功时在仓库目录执行")
+					})
+
+					ui.Divider(c)
+
+					ui.Column(c).FillWidth().Gap(t.Space(2)).Children(func() {
+						ui.Text(c, "自动提交与推送（Auto Commit & Push）").Bold()
+						ui.Checkbox(c, &a.Repos.formAutoPush, "开启自动提交并推送（仅监听文件变更，空闲零磁盘 IO）")
+						ui.Checkbox(c, &a.Repos.formPaused, "暂停此仓库同步（暂不自动拉取和自动推送）")
+
+						if a.Repos.formAutoPush {
+							ui.Row(c).FillWidth().Gap(t.Space(3)).Children(func() {
+								ui.Column(c).Grow(1).Children(func() {
+									ui.Field(c, "编辑后静默延迟（预设）", func() {
+										sel := ui.Select(c, &a.Repos.formDelayPreset, autoPushDelayOptions).FillWidth()
+										if sel.Changed() {
+											if sec, ok := presetToSec(a.Repos.formDelayPreset); ok {
+												a.Repos.formDelaySec = strconv.Itoa(sec)
+											}
+										}
+									})
+								})
+								ui.Column(c).Grow(1).Children(func() {
+									ui.Field(c, "自定义延迟时间（秒，最小 5）", func() {
+										inp := ui.TextInput(c, &a.Repos.formDelaySec).FillWidth().Placeholder("60")
+										if inp.Changed() {
+											a.Repos.formDelayPreset = secToPreset(a.Repos.formDelaySec)
+										}
+									})
+								})
+							})
+
+							ui.Field(c, "自动提交信息（可选，支持 {time} 占位符）", func() {
+								ui.TextInput(c, &a.Repos.formCommitMsg).FillWidth().Placeholder("留空默认：chore(auto-sync): YYYY-MM-DD HH:MM:SS")
+							})
+						}
+					})
+
+					if a.Repos.inspectMsg != "" {
+						ui.Text(c, a.Repos.inspectMsg).TextColor(t.TextMuted).MaxWidth(520)
+					}
 				})
 			})
-
-			ui.Row(c).FillWidth().Gap(t.Space(3)).Children(func() {
-				ui.Column(c).Grow(1).Children(func() {
-					ui.Field(c, "合并策略", func() {
-						ui.Select(c, &a.Repos.formMode, []string{agent.MergeModeFFOnly, agent.MergeModeAutoMerge}).FillWidth()
-					})
-				})
-				ui.Column(c).Grow(1).Children(func() {
-					ui.Field(c, "Git 超时 (秒)", func() {
-						ui.TextInput(c, &a.Repos.formTimeout).FillWidth().Placeholder("60")
-					})
-				})
-			})
-
-			ui.Field(c, "同步后回调命令 post_sync_cmd（可选）", func() {
-				ui.TextInput(c, &a.Repos.formPostCmd).FillWidth().Placeholder("仅在同步成功时在仓库目录执行，例如：npm run build")
-			})
-
-			if a.Repos.inspectMsg != "" {
-				ui.Text(c, a.Repos.inspectMsg).TextColor(t.TextMuted).MaxWidth(520)
-			}
 
 			ui.Divider(c)
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(t.Space(2)).Children(func() {
@@ -381,14 +536,31 @@ func (a *App) saveRepoForm() {
 		timeout = v
 	}
 
+	delaySec := 0
+	if a.Repos.formAutoPush {
+		delaySec = agent.DefaultAutoPushDelaySec
+		if raw := strings.TrimSpace(a.Repos.formDelaySec); raw != "" {
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < agent.MinAutoPushDelaySec {
+				a.Notify(Warning, "延迟时间无效", fmt.Sprintf("自动推送延迟时间必须为不小于 %d 的整数（秒）。", agent.MinAutoPushDelaySec))
+				return
+			}
+			delaySec = v
+		}
+	}
+
 	rc := agent.RepoConfig{
-		Name:          strings.TrimSpace(a.Repos.formName),
-		Path:          path,
-		Branch:        strings.TrimSpace(a.Repos.formBranch),
-		Remote:        strings.TrimSpace(a.Repos.formRemote),
-		MergeMode:     strings.TrimSpace(a.Repos.formMode),
-		GitTimeoutSec: timeout,
-		PostSyncCmd:   strings.TrimSpace(a.Repos.formPostCmd),
+		Name:             strings.TrimSpace(a.Repos.formName),
+		Path:             path,
+		Branch:           strings.TrimSpace(a.Repos.formBranch),
+		Remote:           strings.TrimSpace(a.Repos.formRemote),
+		MergeMode:        strings.TrimSpace(a.Repos.formMode),
+		GitTimeoutSec:    timeout,
+		PostSyncCmd:      strings.TrimSpace(a.Repos.formPostCmd),
+		Paused:           a.Repos.formPaused,
+		AutoPush:         a.Repos.formAutoPush,
+		AutoPushDelaySec: delaySec,
+		CommitMessage:    strings.TrimSpace(a.Repos.formCommitMsg),
 	}
 	rc.ApplyDefaults()
 
@@ -402,6 +574,44 @@ func (a *App) saveRepoForm() {
 
 	a.Repos.editOpen = false
 	a.applyConfig(cfg, "仓库配置已保存", rc.DisplayName())
+}
+
+func (a *App) toggleRepoPaused(idx int, paused bool) {
+	if idx < 0 || idx >= len(a.snap.Repos) {
+		return
+	}
+	name := a.snap.Repos[idx].Config.DisplayName()
+	if a.svc == nil {
+		if idx < len(a.snap.Config.Repos) {
+			a.snap.Config.Repos[idx].Paused = paused
+		}
+		a.snap.Repos[idx].Config.Paused = paused
+		if paused {
+			a.toast("已暂停仓库同步", name, "")
+		} else {
+			a.toast("已恢复仓库同步", name, "")
+		}
+		a.refresh()
+		return
+	}
+	go func() {
+		err := a.svc.SetRepoPaused(idx, paused)
+		a.post(func() {
+			a.syncFromService()
+			if err != nil {
+				log.Error("切换仓库启停失败: %v", err)
+				a.toast("操作失败", err.Error(), "error")
+			} else if paused {
+				a.toast("已暂停仓库同步", name, "")
+			} else {
+				a.toast("已恢复仓库同步", name, "")
+			}
+			if a.OnTrayRefresh != nil {
+				a.OnTrayRefresh()
+			}
+			a.refresh()
+		})
+	}()
 }
 
 func (a *App) repoDeleteAlert(c *ui.Context) {

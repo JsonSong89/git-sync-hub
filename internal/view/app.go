@@ -310,9 +310,23 @@ func (a *App) header(c *ui.Context) {
 
 			ui.Spacer(c)
 
+			if a.snap.Paused {
+				ui.Badge(c, "已暂停").Background(t.Warning).TextColor(t.Text)
+			}
+
 			// Live relay connection status pill.
 			label, bg, fg := connStatusStyle(t, a.snap.Conn)
 			ui.Badge(c, label).Background(bg).TextColor(fg)
+
+			if a.snap.Paused {
+				ui.PrimaryButton(c, "恢复同步").OnClick(func() {
+					a.toggleGlobalPause(false)
+				})
+			} else {
+				ui.Button(c, "暂停同步").OnClick(func() {
+					a.toggleGlobalPause(true)
+				})
+			}
 
 			if a.snap.Running {
 				ui.Button(c, "断开").OnClick(func() {
@@ -358,10 +372,38 @@ func (a *App) disconnectService() {
 		return
 	}
 	go func() {
-		a.svc.Stop()
+		a.svc.StopRelay()
 		a.post(func() {
 			a.syncFromService()
-			a.toast("已断开中继连接", "后台自动同步已暂停", "")
+			a.toast("已断开中继连接", "远端实时拉取通知已停止", "")
+			if a.OnTrayRefresh != nil {
+				a.OnTrayRefresh()
+			}
+			a.refresh()
+		})
+	}()
+}
+
+func (a *App) toggleGlobalPause(paused bool) {
+	if a.svc == nil {
+		a.snap.Paused = paused
+		if paused {
+			a.toast("已暂停全部同步", "自动拉取与自动推送均已暂停", "")
+		} else {
+			a.toast("已恢复全部同步", "自动拉取与自动推送已恢复", "")
+		}
+		a.refresh()
+		return
+	}
+	go func() {
+		a.svc.SetPaused(paused)
+		a.post(func() {
+			a.syncFromService()
+			if paused {
+				a.toast("已暂停全部同步", "自动拉取与自动推送均已暂停", "")
+			} else {
+				a.toast("已恢复全部同步", "自动拉取与自动推送已恢复", "")
+			}
 			if a.OnTrayRefresh != nil {
 				a.OnTrayRefresh()
 			}

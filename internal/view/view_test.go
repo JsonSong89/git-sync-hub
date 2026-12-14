@@ -185,3 +185,53 @@ func TestAboutDialogAndInvalidDirWarning(t *testing.T) {
 		t.Fatalf("expected invalid dir warning, got %+v", *msgs)
 	}
 }
+
+func TestAutoPushFormValidationAndGlobalPause(t *testing.T) {
+	a, msgs := newTestApp(t)
+	tt := ui.NewTester(a.View, 1080, 720)
+
+	// Toggle global pause from header button.
+	clickButton(t, tt, "暂停同步")
+	if !a.snap.Paused {
+		t.Fatalf("expected global pause active after clicking 暂停同步")
+	}
+	if !tt.HasText("恢复同步") {
+		t.Fatalf("expected 恢复同步 button when paused; texts=%q", tt.Texts())
+	}
+	clickButton(t, tt, "恢复同步")
+	if a.snap.Paused {
+		t.Fatalf("expected global pause cleared after clicking 恢复同步")
+	}
+
+	// Open add repo modal and validate invalid auto-push delay (< 5s).
+	repoDir := t.TempDir()
+	a.openAddRepoModal()
+	a.Repos.formName = "bruno-docs"
+	a.Repos.formPath = repoDir
+	a.Repos.formAutoPush = true
+	a.Repos.formDelaySec = "2"
+	tt.Frame()
+
+	clickButton(t, tt, "保存")
+	if len(*msgs) != 1 || (*msgs)[0].title != "延迟时间无效" {
+		t.Fatalf("expected invalid delay warning, got %+v", *msgs)
+	}
+
+	// Valid custom delay and commit message save cleanly.
+	a.Repos.formDelaySec = "90"
+	a.Repos.formCommitMsg = "docs(bruno): auto {time}"
+	a.Repos.formPaused = true
+	tt.Frame()
+
+	clickButton(t, tt, "保存")
+	if a.Repos.editOpen {
+		t.Fatalf("modal should close after valid auto-push save")
+	}
+	if len(a.snap.Config.Repos) != 1 {
+		t.Fatalf("expected 1 repo saved, got %d", len(a.snap.Config.Repos))
+	}
+	got := a.snap.Config.Repos[0]
+	if !got.AutoPush || got.AutoPushDelaySec != 90 || !got.Paused || got.CommitMessage != "docs(bruno): auto {time}" {
+		t.Fatalf("unexpected auto-push repo config: %+v", got)
+	}
+}

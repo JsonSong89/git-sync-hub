@@ -21,6 +21,12 @@ repos:
     git_timeout_sec: 60
     # 可选：仅在同步成功（HEAD 更新）后在仓库目录下执行的回调命令
     post_sync_cmd: ""
+    # 可选：暂停该仓库的自动拉取与自动推送
+    paused: false
+    # 可选：自动提交并推送（适合 Bruno 文档、笔记仓库；Windows 走单句柄事件监听，空闲零磁盘 IO）
+    auto_push: false
+    auto_push_delay_sec: 60     # 编辑停止后的静默延迟（秒，最小 5）
+    commit_message: ""          # 可选自定义提交信息，支持 {time} 占位符
 
   - name: "project-b"
     path: "/opt/services/project-b"

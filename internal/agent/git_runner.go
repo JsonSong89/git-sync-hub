@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -26,7 +27,7 @@ type RepoInfo struct {
 	CommitTime    int64
 }
 
-// SyncResult is the outcome of one safe sync pipeline execution.
+// SyncResult is the outcome of one safe sync or auto-push pipeline execution.
 type SyncResult struct {
 	RepoKey        string
 	CurrentBranch  string
@@ -36,6 +37,7 @@ type SyncResult struct {
 	Message        string
 	PostSyncOutput string
 	PostSyncErr    error
+	Pushed         bool
 }
 
 // GitRunner executes safe, non-destructive Git operations via os/exec.
@@ -225,13 +227,7 @@ func (g *GitRunner) Sync(ctx context.Context, cfg RepoConfig, repoKey string) Sy
 
 	// 2) Attempt non-interactive 3-way merge.
 	// On headless servers without global git identity, provide a fallback committer only when unset.
-	mergeArgs := []string{}
-	if v, err := g.runGit(runCtx, cfg.Path, "config", "--get", "user.name"); err != nil || strings.TrimSpace(v) == "" {
-		mergeArgs = append(mergeArgs, "-c", "user.name=git-sync-agent")
-	}
-	if v, err := g.runGit(runCtx, cfg.Path, "config", "--get", "user.email"); err != nil || strings.TrimSpace(v) == "" {
-		mergeArgs = append(mergeArgs, "-c", "user.email=git-sync-agent@localhost")
-	}
+	mergeArgs := g.identityArgs(runCtx, cfg.Path)
 	mergeArgs = append(mergeArgs, "merge", "--no-edit", remoteRef)
 
 	if _, err := g.runGit(runCtx, cfg.Path, mergeArgs...); err != nil {
@@ -266,6 +262,284 @@ func (g *GitRunner) Sync(ctx context.Context, cfg RepoConfig, repoKey string) Sy
 	res.Message = fmt.Sprintf("自动三方合并成功 (%s -> %s)", shortHash(localHash), shortHash(res.Hash))
 	g.maybeRunPostSync(ctx, cfg, &res)
 	return res
+}
+
+// AutoCommitAndPush stages and commits local working tree changes (if any),
+// safely integrates remote updates via rebase (aborting cleanly on conflict),
+// and pushes the target branch to remote without ever running destructive Git
+// commands or force-push.
+func (g *GitRunner) AutoCommitAndPush(ctx context.Context, cfg RepoConfig, repoKey string) SyncResult {
+	cfg.ApplyDefaults()
+	res := SyncResult{RepoKey: repoKey}
+
+	timeout := time.Duration(cfg.GitTimeoutSec) * time.Second
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	fillHead := func() {
+		if h, err := g.runGit(runCtx, cfg.Path, "rev-parse", "HEAD"); err == nil {
+			res.Hash = strings.TrimSpace(h)
+		}
+		if ct, err := g.readCommitTime(runCtx, cfg.Path); err == nil {
+			res.CommitTime = ct
+		}
+	}
+
+	curBranch, err := g.runGit(runCtx, cfg.Path, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		res.Status = protocol.StatusError
+		res.Message = fmt.Sprintf("检查当前分支失败: %v", err)
+		return res
+	}
+	curBranch = strings.TrimSpace(curBranch)
+	res.CurrentBranch = curBranch
+	fillHead()
+
+	if curBranch != cfg.Branch {
+		res.Status = protocol.StatusSkipped
+		res.Message = fmt.Sprintf("当前分支为 %s，非目标分支 %s，已跳过自动推送", curBranch, cfg.Branch)
+		return res
+	}
+
+	if g.inProgressConflictOp(runCtx, cfg.Path) {
+		res.Status = protocol.StatusSkipped
+		res.Message = "仓库正处于未完成的合并/变基状态，已跳过自动推送"
+		return res
+	}
+
+	porcelain, err := g.runGit(runCtx, cfg.Path, "status", "--porcelain")
+	if err != nil {
+		res.Status = protocol.StatusError
+		res.Message = fmt.Sprintf("检查工作区状态失败: %v", err)
+		return res
+	}
+	if hasUnmergedEntries(porcelain) {
+		res.Status = protocol.StatusSkipped
+		res.Message = "工作区存在未解决的冲突文件，已跳过自动提交"
+		return res
+	}
+	hasWorktreeChanges := strings.TrimSpace(porcelain) != ""
+
+	remoteRef := cfg.Remote + "/" + cfg.Branch
+	// Fast local-only exit when working tree is clean and no unpushed commits exist.
+	if !hasWorktreeChanges {
+		if remoteHash, rErr := g.runGit(runCtx, cfg.Path, "rev-parse", remoteRef); rErr == nil {
+			if strings.TrimSpace(remoteHash) == res.Hash {
+				res.Status = protocol.StatusUpToDate
+				res.Message = "工作区无变更，已是最新"
+				return res
+			}
+			if ahead, aErr := g.isAncestor(runCtx, cfg.Path, remoteRef, "HEAD"); aErr == nil && !ahead {
+				res.Status = protocol.StatusUpToDate
+				res.Message = "无待推送的本地变更"
+				return res
+			}
+		}
+	}
+
+	beforeHash := res.Hash
+	committed := false
+	if hasWorktreeChanges {
+		if _, err := g.runGit(runCtx, cfg.Path, "add", "-A"); err != nil {
+			res.Status = protocol.StatusError
+			res.Message = fmt.Sprintf("git add 失败: %v", err)
+			return res
+		}
+		if g.hasStagedChanges(runCtx, cfg.Path) {
+			msg := formatCommitMessage(cfg.CommitMessage, time.Now())
+			commitArgs := g.identityArgs(runCtx, cfg.Path)
+			commitArgs = append(commitArgs, "commit", "-m", msg)
+			if _, err := g.runGit(runCtx, cfg.Path, commitArgs...); err != nil {
+				res.Status = protocol.StatusError
+				res.Message = fmt.Sprintf("git commit 失败: %v", err)
+				return res
+			}
+			committed = true
+			fillHead()
+		}
+	}
+
+	if !committed {
+		if remoteHash, rErr := g.runGit(runCtx, cfg.Path, "rev-parse", remoteRef); rErr == nil && strings.TrimSpace(remoteHash) == res.Hash {
+			res.Status = protocol.StatusUpToDate
+			res.Message = "工作区无有效变更，无需推送"
+			return res
+		}
+	}
+
+	// Fetch remote before pushing so we detect divergence and integrate cleanly.
+	if _, err := g.runGit(runCtx, cfg.Path, "fetch", cfg.Remote, cfg.Branch); err != nil {
+		fillHead()
+		res.Status = protocol.StatusError
+		if committed {
+			res.Message = fmt.Sprintf("已本地提交 (%s)，但 git fetch 失败: %v", shortHash(res.Hash), err)
+		} else {
+			res.Message = fmt.Sprintf("推送前 git fetch 失败: %v", err)
+		}
+		return res
+	}
+
+	localHash := res.Hash
+	if h, err := g.runGit(runCtx, cfg.Path, "rev-parse", "HEAD"); err == nil {
+		localHash = strings.TrimSpace(h)
+		res.Hash = localHash
+	}
+
+	if remoteHashOut, rErr := g.runGit(runCtx, cfg.Path, "rev-parse", remoteRef); rErr == nil {
+		remoteHash := strings.TrimSpace(remoteHashOut)
+		if localHash == remoteHash {
+			fillHead()
+			res.Status = protocol.StatusUpToDate
+			res.Message = "与远端一致，无需推送"
+			return res
+		}
+		ahead, err := g.isAncestor(runCtx, cfg.Path, remoteRef, "HEAD")
+		if err != nil {
+			res.Status = protocol.StatusError
+			res.Message = fmt.Sprintf("推送前 DAG 检查失败: %v", err)
+			return res
+		}
+		if !ahead {
+			behind, err := g.isAncestor(runCtx, cfg.Path, "HEAD", remoteRef)
+			if err != nil {
+				res.Status = protocol.StatusError
+				res.Message = fmt.Sprintf("推送前 DAG 祖先检查失败: %v", err)
+				return res
+			}
+			if behind {
+				if _, err := g.runGit(runCtx, cfg.Path, "merge", "--ff-only", remoteRef); err != nil {
+					fillHead()
+					res.Status = protocol.StatusSkipped
+					res.Message = fmt.Sprintf("远端有更新且无法快进，已跳过: %v", err)
+					return res
+				}
+				fillHead()
+				res.Status = protocol.StatusSynced
+				res.Message = fmt.Sprintf("已快进拉取远端更新 (%s -> %s)", shortHash(localHash), shortHash(res.Hash))
+				return res
+			}
+
+			// Diverged: rebase local commits onto remoteRef; abort cleanly on any conflict.
+			rebaseArgs := g.identityArgs(runCtx, cfg.Path)
+			rebaseArgs = append(rebaseArgs, "rebase", remoteRef)
+			if _, err := g.runGit(runCtx, cfg.Path, rebaseArgs...); err != nil {
+				checkCtx, checkCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				inProgress := g.inProgressConflictOp(checkCtx, cfg.Path)
+				checkCancel()
+
+				if inProgress {
+					abortCtx, abortCancel := context.WithTimeout(context.Background(), 15*time.Second)
+					_, abortErr := g.runGit(abortCtx, cfg.Path, "rebase", "--abort")
+					abortCancel()
+
+					fillHead()
+					res.Status = protocol.StatusConflictAborted
+					if abortErr != nil {
+						res.Message = fmt.Sprintf("推送前变基冲突且 abort 失败: rebase=%v; abort=%v", err, abortErr)
+					} else {
+						res.Message = "推送前与远端更新冲突，已安全回滚 (--abort)，本地提交已保留"
+					}
+					return res
+				}
+
+				fillHead()
+				res.Status = protocol.StatusError
+				res.Message = fmt.Sprintf("推送前变基失败: %v", err)
+				return res
+			}
+			fillHead()
+		}
+	}
+
+	if _, err := g.runGit(runCtx, cfg.Path, "push", cfg.Remote, cfg.Branch); err != nil {
+		fillHead()
+		res.Status = protocol.StatusError
+		if committed {
+			res.Message = fmt.Sprintf("已本地提交 (%s)，但 git push 失败: %v", shortHash(res.Hash), err)
+		} else {
+			res.Message = fmt.Sprintf("git push 失败: %v", err)
+		}
+		return res
+	}
+
+	fillHead()
+	res.Pushed = true
+	res.Status = protocol.StatusSynced
+	if committed && beforeHash != "" && beforeHash != res.Hash {
+		res.Message = fmt.Sprintf("自动提交并推送成功 (%s -> %s)", shortHash(beforeHash), shortHash(res.Hash))
+	} else if committed {
+		res.Message = fmt.Sprintf("自动提交并推送成功 (%s)", shortHash(res.Hash))
+	} else {
+		res.Message = fmt.Sprintf("自动推送成功 (%s)", shortHash(res.Hash))
+	}
+	return res
+}
+
+func (g *GitRunner) identityArgs(ctx context.Context, dir string) []string {
+	var args []string
+	if v, err := g.runGit(ctx, dir, "config", "--get", "user.name"); err != nil || strings.TrimSpace(v) == "" {
+		args = append(args, "-c", "user.name=git-sync-agent")
+	}
+	if v, err := g.runGit(ctx, dir, "config", "--get", "user.email"); err != nil || strings.TrimSpace(v) == "" {
+		args = append(args, "-c", "user.email=git-sync-agent@localhost")
+	}
+	return args
+}
+
+func (g *GitRunner) inProgressConflictOp(ctx context.Context, dir string) bool {
+	gitDirOut, err := g.runGit(ctx, dir, "rev-parse", "--git-dir")
+	if err != nil {
+		return false
+	}
+	gitDir := strings.TrimSpace(gitDirOut)
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(dir, gitDir)
+	}
+	for _, marker := range []string{"MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "rebase-merge", "rebase-apply"} {
+		if _, statErr := os.Stat(filepath.Join(gitDir, marker)); statErr == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *GitRunner) hasStagedChanges(ctx context.Context, dir string) bool {
+	cmd := exec.CommandContext(ctx, "git", "diff", "--cached", "--quiet")
+	cmd.Dir = dir
+	cmd.Env = gitEnv()
+	configureCmd(cmd)
+	err := cmd.Run()
+	if err == nil {
+		return false
+	}
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == 1
+}
+
+func hasUnmergedEntries(porcelain string) bool {
+	for _, line := range strings.Split(porcelain, "\n") {
+		if len(line) < 2 {
+			continue
+		}
+		xy := line[:2]
+		switch xy {
+		case "DD", "AU", "UD", "UA", "DU", "AA", "UU":
+			return true
+		}
+	}
+	return false
+}
+
+func formatCommitMessage(tpl string, now time.Time) string {
+	ts := now.Format("2006-01-02 15:04:05")
+	tpl = strings.TrimSpace(tpl)
+	if tpl == "" {
+		return "chore(auto-sync): " + ts
+	}
+	if strings.Contains(tpl, "{time}") {
+		return strings.ReplaceAll(tpl, "{time}", ts)
+	}
+	return tpl
 }
 
 func (g *GitRunner) maybeRunPostSync(ctx context.Context, cfg RepoConfig, res *SyncResult) {

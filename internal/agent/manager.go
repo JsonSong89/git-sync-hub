@@ -23,8 +23,17 @@ type RepoStatus struct {
 	Message       string
 	Syncing       bool
 	LastSyncAt    time.Time
+	LastPushAt    time.Time
+	NextPushAt    time.Time
 	InitError     string
 }
+
+type repoOp int
+
+const (
+	opSync repoOp = iota
+	opPush
+)
 
 type managedRepo struct {
 	index int
@@ -32,7 +41,8 @@ type managedRepo struct {
 
 	mu            sync.Mutex
 	running       bool
-	pending       bool
+	pendingSync   bool
+	pendingPush   bool
 	repoKey       string
 	remoteURL     string
 	normalizedURL string
@@ -42,6 +52,9 @@ type managedRepo struct {
 	status        string
 	message       string
 	lastSyncAt    time.Time
+	lastPushAt    time.Time
+	nextPushAt    time.Time
+	suppressUntil time.Time
 	initError     string
 }
 
@@ -208,42 +221,123 @@ func (m *Manager) RegisterRepos(ctx context.Context) []protocol.RegisterRepo {
 	return out
 }
 
-// TriggerByKey schedules a coalesced sync for every managed repo matching repoKey.
+// TriggerByKey schedules a coalesced sync for every non-paused managed repo matching repoKey.
 func (m *Manager) TriggerByKey(ctx context.Context, repoKey, reason string) int {
 	m.mu.RLock()
 	targets := append([]*managedRepo(nil), m.byKey[repoKey]...)
 	m.mu.RUnlock()
 
+	triggered := 0
 	for _, mr := range targets {
-		m.scheduleRepo(ctx, mr, reason)
+		if mr.isPaused() {
+			m.logger.Debug("sync skipped (repo paused)", "path", mr.cfg.Path, "reason", reason)
+			continue
+		}
+		m.scheduleRepo(ctx, mr, opSync, reason)
+		triggered++
 	}
-	return len(targets)
+	return triggered
 }
 
 // TriggerByIndex schedules a coalesced sync for the repository at index idx.
 func (m *Manager) TriggerByIndex(ctx context.Context, idx int, reason string) bool {
-	m.mu.RLock()
-	var target *managedRepo
-	if idx >= 0 && idx < len(m.repos) {
-		target = m.repos[idx]
-	}
-	m.mu.RUnlock()
+	target := m.repoAt(idx)
 	if target == nil {
 		return false
 	}
-	m.scheduleRepo(ctx, target, reason)
+	if reason != "manual" && target.isPaused() {
+		return false
+	}
+	m.scheduleRepo(ctx, target, opSync, reason)
 	return true
 }
 
-// TriggerAll schedules a coalesced sync for every configured repository.
+// TriggerPushByIndex schedules a coalesced auto-commit & push for the repository at index idx.
+func (m *Manager) TriggerPushByIndex(ctx context.Context, idx int, reason string) bool {
+	target := m.repoAt(idx)
+	if target == nil {
+		return false
+	}
+	if reason != "manual_push" && target.isPaused() {
+		return false
+	}
+	m.scheduleRepo(ctx, target, opPush, reason)
+	return true
+}
+
+// TriggerAll schedules a coalesced sync for every non-paused configured repository.
 func (m *Manager) TriggerAll(ctx context.Context, reason string) {
 	m.mu.RLock()
 	list := append([]*managedRepo(nil), m.repos...)
 	m.mu.RUnlock()
 
 	for _, mr := range list {
-		m.scheduleRepo(ctx, mr, reason)
+		if mr.isPaused() {
+			continue
+		}
+		m.scheduleRepo(ctx, mr, opSync, reason)
 	}
+}
+
+// SetRepoPaused updates the paused flag of repository idx in place.
+func (m *Manager) SetRepoPaused(idx int, paused bool) bool {
+	mr := m.repoAt(idx)
+	if mr == nil {
+		return false
+	}
+	mr.mu.Lock()
+	mr.cfg.Paused = paused
+	if paused {
+		mr.nextPushAt = time.Time{}
+	}
+	mr.mu.Unlock()
+	m.notifyChange()
+	return true
+}
+
+// IsRepoSuppressed reports whether filesystem events for repo idx should be
+// ignored because the repo is paused, currently running a Git operation, or
+// within the brief post-sync cooldown window.
+func (m *Manager) IsRepoSuppressed(idx int) bool {
+	mr := m.repoAt(idx)
+	if mr == nil {
+		return true
+	}
+	mr.mu.Lock()
+	suppressed := mr.cfg.Paused || mr.running || time.Now().Before(mr.suppressUntil)
+	mr.mu.Unlock()
+	return suppressed
+}
+
+// SetNextPushAt records the scheduled auto-push timestamp (or zero to clear).
+func (m *Manager) SetNextPushAt(idx int, next time.Time) {
+	mr := m.repoAt(idx)
+	if mr == nil {
+		return
+	}
+	mr.mu.Lock()
+	changed := !mr.nextPushAt.Equal(next)
+	mr.nextPushAt = next
+	mr.mu.Unlock()
+	if changed {
+		m.notifyChange()
+	}
+}
+
+func (m *Manager) repoAt(idx int) *managedRepo {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if idx < 0 || idx >= len(m.repos) {
+		return nil
+	}
+	return m.repos[idx]
+}
+
+func (mr *managedRepo) isPaused() bool {
+	mr.mu.Lock()
+	p := mr.cfg.Paused
+	mr.mu.Unlock()
+	return p
 }
 
 // Wait blocks until all in-flight repository sync goroutines complete.
@@ -273,6 +367,8 @@ func (m *Manager) Snapshots() []RepoStatus {
 			Message:       mr.message,
 			Syncing:       mr.running,
 			LastSyncAt:    mr.lastSyncAt,
+			LastPushAt:    mr.lastPushAt,
+			NextPushAt:    mr.nextPushAt,
 			InitError:     mr.initError,
 		})
 		mr.mu.Unlock()
@@ -280,17 +376,22 @@ func (m *Manager) Snapshots() []RepoStatus {
 	return out
 }
 
-func (m *Manager) scheduleRepo(ctx context.Context, mr *managedRepo, reason string) {
+func (m *Manager) scheduleRepo(ctx context.Context, mr *managedRepo, op repoOp, reason string) {
 	mr.mu.Lock()
 	if mr.running {
-		// Coalesce concurrent notifications into at most 1 follow-up run.
-		mr.pending = true
+		// Coalesce concurrent notifications into at most 1 follow-up sync/push.
+		if op == opPush {
+			mr.pendingPush = true
+		} else {
+			mr.pendingSync = true
+		}
 		mr.mu.Unlock()
-		m.logger.Debug("sync coalesced (already running)", "path", mr.cfg.Path, "reason", reason)
+		m.logger.Debug("repo task coalesced (already running)", "path", mr.cfg.Path, "reason", reason)
 		return
 	}
 	mr.running = true
-	mr.pending = false
+	mr.pendingSync = false
+	mr.pendingPush = false
 	mr.mu.Unlock()
 
 	m.notifyChange()
@@ -298,21 +399,42 @@ func (m *Manager) scheduleRepo(ctx context.Context, mr *managedRepo, reason stri
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
+		curOp := op
+		curReason := reason
 		for {
-			m.runOnce(ctx, mr, reason)
+			if curOp == opPush {
+				m.runPushOnce(ctx, mr, curReason)
+			} else {
+				m.runOnce(ctx, mr, curReason)
+			}
 
 			mr.mu.Lock()
-			if !mr.pending || ctx.Err() != nil {
+			if ctx.Err() != nil {
 				mr.running = false
-				mr.pending = false
+				mr.pendingSync = false
+				mr.pendingPush = false
 				mr.mu.Unlock()
 				m.notifyChange()
 				return
 			}
-			// Consume coalesced dirty flag and run once more.
-			mr.pending = false
-			reason = "coalesced"
+			if mr.pendingSync {
+				mr.pendingSync = false
+				curOp = opSync
+				curReason = "coalesced"
+				mr.mu.Unlock()
+				continue
+			}
+			if mr.pendingPush {
+				mr.pendingPush = false
+				curOp = opPush
+				curReason = "coalesced_push"
+				mr.mu.Unlock()
+				continue
+			}
+			mr.running = false
 			mr.mu.Unlock()
+			m.notifyChange()
+			return
 		}
 	}()
 }
@@ -355,6 +477,9 @@ func (m *Manager) runOnce(ctx context.Context, mr *managedRepo, reason string) {
 	mr.status = res.Status
 	mr.message = res.Message
 	mr.lastSyncAt = time.Now()
+	if res.Status == protocol.StatusSynced {
+		mr.suppressUntil = time.Now().Add(1500 * time.Millisecond)
+	}
 	if res.Status != protocol.StatusError {
 		mr.initError = ""
 	}
@@ -377,6 +502,87 @@ func (m *Manager) runOnce(ctx context.Context, mr *managedRepo, reason string) {
 	m.mu.RUnlock()
 
 	if reportCb != nil && repoKey != "" {
+		reportCb(protocol.StatusReportPayload{
+			RepoKey:    repoKey,
+			Hash:       res.Hash,
+			CommitTime: res.CommitTime,
+			Status:     res.Status,
+			Message:    res.Message,
+		})
+	}
+	m.notifyChange()
+}
+
+func (m *Manager) runPushOnce(ctx context.Context, mr *managedRepo, reason string) {
+	mr.mu.Lock()
+	cfg := mr.cfg
+	repoKey := mr.repoKey
+	mr.nextPushAt = time.Time{}
+	mr.mu.Unlock()
+
+	if repoKey == "" {
+		if info, err := m.runner.Inspect(ctx, cfg); err == nil {
+			repoKey = info.RepoKey
+			mr.mu.Lock()
+			mr.repoKey = info.RepoKey
+			mr.remoteURL = info.RemoteURL
+			mr.normalizedURL = info.NormalizedURL
+			mr.currentBranch = info.CurrentBranch
+			mr.hash = info.Hash
+			mr.commitTime = info.CommitTime
+			mr.initError = ""
+			mr.mu.Unlock()
+		}
+	}
+
+	m.logger.Info("auto-push checking repo", "path", cfg.Path, "branch", cfg.Branch, "reason", reason)
+	res := m.runner.AutoCommitAndPush(ctx, cfg, repoKey)
+
+	now := time.Now()
+	mr.mu.Lock()
+	if res.CurrentBranch != "" {
+		mr.currentBranch = res.CurrentBranch
+	}
+	if res.Hash != "" {
+		mr.hash = res.Hash
+	}
+	if res.CommitTime > 0 {
+		mr.commitTime = res.CommitTime
+	}
+	mr.status = res.Status
+	mr.message = res.Message
+	mr.lastSyncAt = now
+	if res.Pushed {
+		mr.lastPushAt = now
+	}
+	if res.Pushed || res.Status == protocol.StatusSynced {
+		mr.suppressUntil = now.Add(1500 * time.Millisecond)
+	}
+	if res.Status != protocol.StatusError {
+		mr.initError = ""
+	}
+	mr.mu.Unlock()
+
+	logFn := m.logger.Info
+	if res.Status == protocol.StatusError || res.Status == protocol.StatusConflictAborted {
+		logFn = m.logger.Warn
+	}
+	logFn("repo auto-push finished",
+		"path", cfg.Path,
+		"branch", cfg.Branch,
+		"status", res.Status,
+		"pushed", res.Pushed,
+		"hash", shortHash(res.Hash),
+		"message", res.Message,
+	)
+
+	m.mu.RLock()
+	reportCb := m.onReport
+	m.mu.RUnlock()
+
+	// Report new HEAD to relay server when pushed or synced (or on error/conflict),
+	// so the server tracks our updated hash and suppresses redundant webhook echoes.
+	if reportCb != nil && repoKey != "" && (res.Pushed || res.Status != protocol.StatusUpToDate) {
 		reportCb(protocol.StatusReportPayload{
 			RepoKey:    repoKey,
 			Hash:       res.Hash,

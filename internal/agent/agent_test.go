@@ -111,6 +111,80 @@ func TestEndToEndServerWebhookToAgentGitSync(t *testing.T) {
 	}
 }
 
+func TestIsIgnoredWatchPath(t *testing.T) {
+	cases := []struct {
+		rel  string
+		want bool
+	}{
+		{".git", true},
+		{`.git\index.lock`, true},
+		{`.GIT\objects\ab\cd`, true},
+		{"sub/.git/HEAD", true},
+		{".gitignore", false},
+		{`bruno\auth\login.bru`, false},
+		{"README.md", false},
+	}
+	for _, tc := range cases {
+		if got := isIgnoredWatchPath(tc.rel); got != tc.want {
+			t.Errorf("isIgnoredWatchPath(%q) = %v, want %v", tc.rel, got, tc.want)
+		}
+	}
+}
+
+func TestPauseControlsAndManualPush(t *testing.T) {
+	env := setupGitTestEnv(t)
+	agentCfg := DefaultConfig()
+	agentCfg.ServerURL = ""
+	agentCfg.FallbackPollSec = 0
+	agentCfg.Repos = []RepoConfig{
+		{
+			Path:             env.agentDir,
+			Branch:           "main",
+			AutoPush:         true,
+			AutoPushDelaySec: 30,
+		},
+	}
+
+	svc := NewService(agentCfg, "", testLogger())
+	svc.StartAutoPush()
+	defer svc.Stop()
+
+	// Toggle global pause.
+	svc.SetPaused(true)
+	if !svc.Snapshot().Paused {
+		t.Fatalf("expected global paused = true")
+	}
+	svc.SetPaused(false)
+	if svc.Snapshot().Paused {
+		t.Fatalf("expected global paused = false")
+	}
+
+	// Toggle per-repo pause.
+	if err := svc.SetRepoPaused(0, true); err != nil {
+		t.Fatalf("SetRepoPaused(true): %v", err)
+	}
+	if !svc.Snapshot().Repos[0].Config.Paused {
+		t.Fatalf("expected repo 0 paused = true")
+	}
+	if err := svc.SetRepoPaused(0, false); err != nil {
+		t.Fatalf("SetRepoPaused(false): %v", err)
+	}
+
+	// Edit file and trigger manual push via Service.PushRepo.
+	writeText(t, filepath.Join(env.agentDir, "collection.bru"), "v1\n")
+	if !svc.PushRepo(0) {
+		t.Fatalf("PushRepo(0) returned false")
+	}
+	waitUntil(t, 5*time.Second, "manual push completed", func() bool {
+		snap := svc.Snapshot()
+		return len(snap.Repos) == 1 && !snap.Repos[0].Syncing && !snap.Repos[0].LastPushAt.IsZero()
+	})
+	originHead := runGitCmd(t, env.bareDir, "rev-parse", "refs/heads/main")
+	if got := svc.Snapshot().Repos[0].Hash; got != originHead {
+		t.Fatalf("pushed hash = %s, want origin HEAD %s", got, originHead)
+	}
+}
+
 func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

@@ -201,3 +201,70 @@ func TestGitRunnerDivergedFFOnlyVsAutoMergeAndConflictAbort(t *testing.T) {
 		t.Fatalf("worktree should be clean after merge --abort, got:\n%s", status)
 	}
 }
+
+func TestGitRunnerAutoCommitAndPushAndRebaseConflict(t *testing.T) {
+	env := setupGitTestEnv(t)
+	runner := NewGitRunner(testLogger())
+	ctx := context.Background()
+
+	cfg := RepoConfig{
+		Path:             env.agentDir,
+		Branch:           "main",
+		AutoPush:         true,
+		AutoPushDelaySec: 10,
+		CommitMessage:    "docs(bruno): sync {time}",
+	}
+
+	// 1. Clean working tree -> early up_to_date without push.
+	resClean := runner.AutoCommitAndPush(ctx, cfg, "k")
+	if resClean.Status != protocol.StatusUpToDate || resClean.Pushed {
+		t.Fatalf("clean auto-push = %+v, want up_to_date without push", resClean)
+	}
+
+	// 2. Edit a file -> auto commit & push to origin.
+	writeText(t, filepath.Join(env.agentDir, "api.bru"), "meta { name: Ping }\n")
+	resPush := runner.AutoCommitAndPush(ctx, cfg, "k")
+	if resPush.Status != protocol.StatusSynced || !resPush.Pushed {
+		t.Fatalf("auto-push failed: %+v", resPush)
+	}
+	originHead := runGitCmd(t, env.bareDir, "rev-parse", "refs/heads/main")
+	if resPush.Hash != originHead {
+		t.Fatalf("origin HEAD = %s, want %s", originHead, resPush.Hash)
+	}
+	commitMsg := runGitCmd(t, env.agentDir, "log", "-1", "--format=%s")
+	if !strings.HasPrefix(commitMsg, "docs(bruno): sync ") {
+		t.Fatalf("unexpected commit message: %q", commitMsg)
+	}
+
+	// 3. Diverged non-conflicting changes -> safe rebase onto remote & push.
+	runGitCmd(t, env.pusherDir, "pull", "--ff-only", "origin", "main")
+	writeText(t, filepath.Join(env.pusherDir, "remote-only.bru"), "from remote\n")
+	runGitCmd(t, env.pusherDir, "add", ".")
+	runGitCmd(t, env.pusherDir, "commit", "-m", "remote edit")
+	runGitCmd(t, env.pusherDir, "push", "origin", "main")
+
+	writeText(t, filepath.Join(env.agentDir, "local-only.bru"), "from local\n")
+	resRebasePush := runner.AutoCommitAndPush(ctx, cfg, "k")
+	if resRebasePush.Status != protocol.StatusSynced || !resRebasePush.Pushed {
+		t.Fatalf("diverged non-conflicting auto-push failed: %+v", resRebasePush)
+	}
+	if got := runGitCmd(t, env.bareDir, "rev-parse", "refs/heads/main"); got != resRebasePush.Hash {
+		t.Fatalf("origin HEAD after rebase push = %s, want %s", got, resRebasePush.Hash)
+	}
+
+	// 4. Diverged conflicting edit on README.md -> rebase aborted safely, local commit preserved.
+	runGitCmd(t, env.pusherDir, "pull", "--ff-only", "origin", "main")
+	writeText(t, filepath.Join(env.pusherDir, "README.md"), "remote-conflict\n")
+	runGitCmd(t, env.pusherDir, "add", ".")
+	runGitCmd(t, env.pusherDir, "commit", "-m", "remote conflict")
+	runGitCmd(t, env.pusherDir, "push", "origin", "main")
+
+	writeText(t, filepath.Join(env.agentDir, "README.md"), "local-conflict\n")
+	resConflict := runner.AutoCommitAndPush(ctx, cfg, "k")
+	if resConflict.Status != protocol.StatusConflictAborted || resConflict.Pushed {
+		t.Fatalf("conflicting auto-push = %+v, want conflict_aborted without push", resConflict)
+	}
+	if status := runGitCmd(t, env.agentDir, "status", "--porcelain"); status != "" {
+		t.Fatalf("worktree should be clean after rebase --abort, got:\n%s", status)
+	}
+}

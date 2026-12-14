@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -14,6 +15,11 @@ const (
 	MergeModeFFOnly = "ff-only"
 	// MergeModeAutoMerge attempts a clean 3-way merge when diverged and immediately aborts on conflict.
 	MergeModeAutoMerge = "auto-merge"
+
+	// DefaultAutoPushDelaySec is the default quiet delay (seconds) after edits before auto commit & push.
+	DefaultAutoPushDelaySec = 60
+	// MinAutoPushDelaySec is the minimum auto-push delay to avoid excessive Git/disk IO.
+	MinAutoPushDelaySec = 5
 )
 
 // Config holds the agent configuration per SPEC v1.0 §6.2, plus optional
@@ -32,13 +38,17 @@ type Config struct {
 
 // RepoConfig describes one local Git repository managed by the agent.
 type RepoConfig struct {
-	Name          string `yaml:"name,omitempty"`
-	Path          string `yaml:"path"`
-	Branch        string `yaml:"branch"`
-	Remote        string `yaml:"remote,omitempty"`
-	MergeMode     string `yaml:"merge_mode,omitempty"`
-	GitTimeoutSec int    `yaml:"git_timeout_sec,omitempty"`
-	PostSyncCmd   string `yaml:"post_sync_cmd,omitempty"`
+	Name             string `yaml:"name,omitempty"`
+	Path             string `yaml:"path"`
+	Branch           string `yaml:"branch"`
+	Remote           string `yaml:"remote,omitempty"`
+	MergeMode        string `yaml:"merge_mode,omitempty"`
+	GitTimeoutSec    int    `yaml:"git_timeout_sec,omitempty"`
+	PostSyncCmd      string `yaml:"post_sync_cmd,omitempty"`
+	Paused           bool   `yaml:"paused,omitempty"`
+	AutoPush         bool   `yaml:"auto_push,omitempty"`
+	AutoPushDelaySec int    `yaml:"auto_push_delay_sec,omitempty"`
+	CommitMessage    string `yaml:"commit_message,omitempty"`
 }
 
 // DefaultConfig returns a Config initialized with safe SPEC defaults.
@@ -145,6 +155,25 @@ func (r *RepoConfig) ApplyDefaults() {
 		r.GitTimeoutSec = 60
 	}
 	r.PostSyncCmd = strings.TrimSpace(r.PostSyncCmd)
+	if r.AutoPush && r.AutoPushDelaySec <= 0 {
+		r.AutoPushDelaySec = DefaultAutoPushDelaySec
+	}
+	if r.AutoPushDelaySec > 0 && r.AutoPushDelaySec < MinAutoPushDelaySec {
+		r.AutoPushDelaySec = MinAutoPushDelaySec
+	}
+	r.CommitMessage = strings.TrimSpace(r.CommitMessage)
+}
+
+// EffectiveAutoPushDelay returns the configured debounce delay duration (clamped to safe bounds).
+func (r RepoConfig) EffectiveAutoPushDelay() time.Duration {
+	sec := r.AutoPushDelaySec
+	if sec <= 0 {
+		sec = DefaultAutoPushDelaySec
+	}
+	if sec < MinAutoPushDelaySec {
+		sec = MinAutoPushDelaySec
+	}
+	return time.Duration(sec) * time.Second
 }
 
 // DisplayName returns the configured Name or falls back to the folder basename.

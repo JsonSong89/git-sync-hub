@@ -61,10 +61,14 @@ func (a *App) dirField(c *ui.Context, label string, path *string, placeholder st
 	})
 }
 
-func repoStatusBadge(c *ui.Context, syncing bool, status string) {
+func repoStatusBadge(c *ui.Context, syncing, paused bool, status string) {
 	t := c.Theme()
 	if syncing {
 		ui.Badge(c, "同步中").Background(t.Accent).TextColor(t.AccentText)
+		return
+	}
+	if paused {
+		ui.Badge(c, "已暂停").Background(t.SurfacePressed).TextColor(t.TextMuted)
 		return
 	}
 	switch status {
