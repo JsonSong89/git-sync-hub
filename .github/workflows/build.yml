@@ -102,7 +102,7 @@ jobs:
             platform: linux/amd64
             artifact: git-sync-hub-desktop-linux-amd64
           - name: macOS
-            os: macos-latest
+            os: macos-15-intel
             platform: darwin/arm64
             artifact: git-sync-hub-desktop-darwin-arm64
     steps:
