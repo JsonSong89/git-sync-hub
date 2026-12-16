@@ -1,4 +1,4 @@
-APP_VERSION ?= 0.1.0
+APP_VERSION ?= 0.1.1
 BUILD_TIME  ?= $(shell date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "-")
 LDFLAGS     := -s -w -X main.version=$(APP_VERSION) -X main.buildTime=$(BUILD_TIME)
 DIST_DIR    := dist

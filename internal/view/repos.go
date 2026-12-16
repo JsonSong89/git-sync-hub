@@ -102,7 +102,10 @@ func (a *App) initReposPage() {
 	a.Repos.table.Key = func(i int) any {
 		if i >= 0 && i < len(a.snap.Repos) {
 			r := a.snap.Repos[i]
-			return fmt.Sprintf("%d:%s:%s", i, r.Config.Path, r.Config.Branch)
+			// Do not include the row index: when repos are reordered or edited
+			// the key must follow the repo itself, or the list treats the
+			// selected row as gone and writes Selected = -1 mid-frame.
+			return fmt.Sprintf("%s:%s", r.Config.Path, r.Config.Branch)
 		}
 		return i
 	}
@@ -165,6 +168,15 @@ func (a *App) reposPage(c *ui.Context) {
 	t := c.Theme()
 	services := c.Services()
 	repos := a.snap.Repos
+	// The table build below may reset a.Repos.Selected to -1 when the chosen
+	// row's key is no longer present (e.g. after editing a repo). Re-check
+	// bounds at use time instead of trusting a value read before the table.
+	selIndex := func() int {
+		if idx := a.Repos.Selected; idx >= 0 && idx < len(repos) {
+			return idx
+		}
+		return -1
+	}
 
 	var healthyCount, syncingCount, pausedCount, attentionCount int
 	for _, r := range repos {
@@ -210,30 +222,30 @@ func (a *App) reposPage(c *ui.Context) {
 				}
 			})
 			ui.Button(c, "同步所选").Disabled(!hasSel).OnClick(func() {
-				if a.svc != nil && hasSel {
-					a.svc.SyncRepo(a.Repos.Selected)
-					a.toast("已触发单仓同步", repos[a.Repos.Selected].Config.DisplayName(), "")
+				if idx := selIndex(); a.svc != nil && idx >= 0 {
+					a.svc.SyncRepo(idx)
+					a.toast("已触发单仓同步", repos[idx].Config.DisplayName(), "")
 					a.refresh()
 				}
 			})
 			ui.Button(c, "立即提交推送").Disabled(!hasSel).OnClick(func() {
-				if a.svc != nil && hasSel {
-					a.svc.PushRepo(a.Repos.Selected)
-					a.toast("已触发提交推送", repos[a.Repos.Selected].Config.DisplayName(), "")
+				if idx := selIndex(); a.svc != nil && idx >= 0 {
+					a.svc.PushRepo(idx)
+					a.toast("已触发提交推送", repos[idx].Config.DisplayName(), "")
 					a.refresh()
 				}
 			})
 			ui.Button(c, pauseBtnLabel).Disabled(!hasSel).OnClick(func() {
-				if hasSel {
-					a.toggleRepoPaused(a.Repos.Selected, !selPaused)
+				if idx := selIndex(); idx >= 0 {
+					a.toggleRepoPaused(idx, !selPaused)
 				}
 			})
 			ui.Button(c, "编辑").Disabled(!hasSel).OnClick(func() {
 				a.openEditRepoModal(a.Repos.Selected)
 			})
 			ui.Button(c, "打开目录").Disabled(!hasSel).OnClick(func() {
-				if hasSel && a.OpenPath != nil {
-					if err := a.OpenPath(repos[a.Repos.Selected].Config.Path); err != nil {
+				if idx, open := selIndex(), a.OpenPath; idx >= 0 && open != nil {
+					if err := open(repos[idx].Config.Path); err != nil {
 						a.toast("打开目录失败", err.Error(), "error")
 						a.refresh()
 					}
@@ -241,8 +253,8 @@ func (a *App) reposPage(c *ui.Context) {
 			})
 			ui.Spacer(c)
 			ui.Button(c, "移除").Disabled(!hasSel).OnClick(func() {
-				if hasSel {
-					a.Repos.deleteIndex = a.Repos.Selected
+				if idx := selIndex(); idx >= 0 {
+					a.Repos.deleteIndex = idx
 					a.Repos.confirmDelete = true
 					a.refresh()
 				}
@@ -325,8 +337,8 @@ func (a *App) reposPage(c *ui.Context) {
 			})
 
 		// Selected repo detail footer
-		if hasSel {
-			sel := repos[a.Repos.Selected]
+		if idx := selIndex(); idx >= 0 {
+			sel := repos[idx]
 			card(c, func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(t.Space(3)).Children(func() {
 					ui.Column(c).Grow(1).Gap(t.Space(1)).Children(func() {

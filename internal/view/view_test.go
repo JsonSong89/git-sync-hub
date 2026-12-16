@@ -8,6 +8,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"git-sync-hub/internal/agent"
 	"git-sync-hub/internal/applog"
 )
 
@@ -107,6 +108,30 @@ func TestAddRepoModalValidationAndSave(t *testing.T) {
 	got := a.snap.Config.Repos[0]
 	if got.Name != "demo-repo" || got.Path != repoDir || got.PostSyncCmd != "echo done" {
 		t.Fatalf("unexpected saved repo config: %+v", got)
+	}
+}
+
+func TestReposPageSurvivesSelectedRowGoneMidFrame(t *testing.T) {
+	a, _ := newTestApp(t)
+	rc := agent.RepoConfig{Path: `C:\one`, Branch: "master"}
+	a.snap.Config.Repos = []agent.RepoConfig{rc}
+	a.snap.Repos = []agent.RepoStatus{{Config: rc}}
+	a.Show(PageRepos)
+	tt := ui.NewTester(a.View, 1080, 720)
+
+	// Choose row 0 so the table remembers its key.
+	a.Repos.Selected = 0
+	tt.Frame()
+
+	// Editing the repo changes its key; the table resets Selected to -1 while
+	// building. Rendering must not index repos[-1] in the same frame.
+	rc.Path = `C:\two`
+	a.snap.Config.Repos = []agent.RepoConfig{rc}
+	a.snap.Repos = []agent.RepoStatus{{Config: rc}}
+	a.Repos.Selected = 0
+	tt.Frame()
+	if a.Repos.Selected != -1 {
+		t.Fatalf("expected selection cleared after repo identity changed, got %d", a.Repos.Selected)
 	}
 }
 

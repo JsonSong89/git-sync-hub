@@ -1,7 +1,7 @@
 {
   "name": "git-sync-hub",
   "identifier": "com.example.gitsynchub",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "out": "build",
   "macos": { "signingIdentity": "-" }
 }
